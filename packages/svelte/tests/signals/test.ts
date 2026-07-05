@@ -1503,4 +1503,30 @@ describe('signals', () => {
 			assert.deepEqual(log, ['inner destroyed', 'inner destroyed']);
 		};
 	});
+
+	// https://github.com/sveltejs/svelte/issues/18420
+	// A prop backed by a parent prop-expression memo is evaluated during init while that memo is
+	// still unconnected. Every derived the memo reads used to be force-connected — connected into
+	// its deps' `reactions` — even though the unconnected memo never registers as their reader,
+	// leaving them connected with zero reactions of their own, a state the disconnect cascade can
+	// never reach. `get` now connects a read derived only when the reader itself is connected, so
+	// an unconnected reader no longer strands the deriveds it reads. No throw required.
+	test('an unconnected derived reading a derived during init does not force-connect it', () => {
+		const src = state(0);
+		const pane = derived(() => $.get(src)); // e.g. a parent's long-lived `$derived`
+
+		const destroy = effect_root(() => {
+			// `prop_memo` is read untracked, so it evaluates unconnected; while it runs it becomes
+			// `active_reaction`, and its read of `pane` must not force-connect `pane` (#18420)
+			const prop_memo = derived(() => $.get(pane));
+			$.get(prop_memo); // init-time (untracked) read
+		});
+
+		return () => {
+			destroy();
+
+			// `pane` must not be left CONNECTED in `src.reactions` with no reader of its own
+			assert.equal(src.reactions, null);
+		};
+	});
 });

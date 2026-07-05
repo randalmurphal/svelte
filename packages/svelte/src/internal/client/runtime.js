@@ -61,8 +61,6 @@ import { without_reactive_context } from './dom/elements/bindings/shared.js';
 import { set_signal_status, update_derived_status } from './reactivity/status.js';
 import * as w from './warnings.js';
 
-let is_updating_effect = false;
-
 export let is_destroying_effect = false;
 
 /** @param {boolean} value */
@@ -441,10 +439,8 @@ export function update_effect(effect) {
 	set_signal_status(effect, CLEAN);
 
 	var previous_effect = active_effect;
-	var was_updating_effect = is_updating_effect;
 
 	active_effect = effect;
-	is_updating_effect = true;
 
 	if (DEV) {
 		var previous_component_fn = dev_current_component_function;
@@ -477,7 +473,6 @@ export function update_effect(effect) {
 			}
 		}
 	} finally {
-		is_updating_effect = was_updating_effect;
 		active_effect = previous_effect;
 
 		if (DEV) {
@@ -659,13 +654,19 @@ export function get(signal) {
 			return value;
 		}
 
-		// connect disconnected deriveds if we are reading them inside an effect,
-		// or inside another derived that is already connected
+		// Connect a disconnected derived only when we read it inside an already-connected
+		// reaction — an effect (always connected) or another derived that is itself connected.
+		// A derived reader that merely runs while an effect updates up-stack, e.g. an
+		// unconnected prop-expression memo evaluated during component init, is *not* connected,
+		// and must not force-connect the deriveds it reads: it never registers as their reader,
+		// so they'd be left connected with zero reactions of their own — a state the disconnect
+		// cascade can never reach (#18420). `reconnect` still connects the whole chain lazily if
+		// the reader connects later.
 		var should_connect =
 			(derived.f & CONNECTED) === 0 &&
 			!untracking &&
 			active_reaction !== null &&
-			(is_updating_effect || (active_reaction.f & CONNECTED) !== 0);
+			(active_reaction.f & CONNECTED) !== 0;
 
 		var is_new = (derived.f & REACTION_RAN) === 0;
 
