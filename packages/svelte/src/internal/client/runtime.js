@@ -110,6 +110,17 @@ export function push_reaction_value(value) {
  */
 export let new_deps = null;
 
+/**
+ * Deriveds freshly connected by the reaction currently being executed (via `get`'s
+ * `should_connect` path). Tracked so that if this reaction throws before committing —
+ * and thus before registering itself as their reader — we can disconnect exactly the
+ * deriveds *this* run connected, without touching deriveds an outer, still-running
+ * reaction connected (which are legitimately readerless until that outer run commits).
+ * See the `catch` in `update_reaction` (#18414).
+ * @type {null | Derived[]}
+ */
+let connected_deriveds = null;
+
 export let skipped_deps = 0;
 
 /**
@@ -222,6 +233,7 @@ function schedule_possible_effect_self_invalidation(signal, effect, root = true)
 /** @param {Reaction} reaction */
 export function update_reaction(reaction) {
 	var previous_deps = new_deps;
+	var previous_connected_deriveds = connected_deriveds;
 	var previous_skipped_deps = skipped_deps;
 	var previous_untracked_writes = untracked_writes;
 	var previous_reaction = active_reaction;
@@ -233,6 +245,7 @@ export function update_reaction(reaction) {
 	var flags = reaction.f;
 
 	new_deps = /** @type {null | Value[]} */ (null);
+	connected_deriveds = /** @type {null | Derived[]} */ (null);
 	skipped_deps = 0;
 	untracked_writes = null;
 	active_reaction = (flags & (BRANCH_EFFECT | ROOT_EFFECT)) === 0 ? reaction : null;
@@ -341,10 +354,39 @@ export function update_reaction(reaction) {
 
 		return result;
 	} catch (error) {
+		// The dependency-commit block above never ran, so any derived this run freshly
+		// connected (via `get`'s `should_connect` path, which sets CONNECTED and registers
+		// the derived into its own deps' `reactions` before running its `fn`) never had this
+		// reaction registered as a reader. Left as-is they stay CONNECTED inside their
+		// dependencies' `reactions` arrays with zero reactions of their own — a state the
+		// disconnect cascade can never reach, leaking them and everything they retain
+		// (#18414). Disconnect exactly the deriveds *this* run connected: a derived connected
+		// by an outer, still-running reaction is legitimately readerless until that outer run
+		// commits, and must not be touched here.
+		var failed_connected = connected_deriveds;
+
+		if (failed_connected !== null) {
+			// null `new_deps` first so the cascade in `remove_reaction` doesn't treat these
+			// as still-in-use by the (failed) current run, and so transitive disconnects in
+			// diamond shapes aren't skipped by its `includes(new_deps, ...)` guard
+			new_deps = null;
+
+			for (var fc = 0; fc < failed_connected.length; fc++) {
+				var failed_derived = failed_connected[fc];
+
+				// still connected + still readerless (a transitive disconnect in this same
+				// loop may already have cleared it)
+				if ((failed_derived.f & CONNECTED) !== 0 && failed_derived.reactions === null) {
+					disconnect_derived(failed_derived);
+				}
+			}
+		}
+
 		return handle_error(error);
 	} finally {
 		reaction.f ^= REACTION_IS_UPDATING;
 		new_deps = previous_deps;
+		connected_deriveds = previous_connected_deriveds;
 		skipped_deps = previous_skipped_deps;
 		untracked_writes = previous_untracked_writes;
 		active_reaction = previous_reaction;
@@ -387,30 +429,38 @@ function remove_reaction(signal, dependency) {
 		// allows us to skip the expensive work of disconnecting and immediately reconnecting it
 		(new_deps === null || !includes.call(new_deps, dependency))
 	) {
-		var derived = /** @type {Derived} */ (dependency);
-
-		// If we are working with a derived that is owned by an effect, then mark it as being
-		// disconnected and remove the mark flag, as it cannot be reliably removed otherwise
-		if ((derived.f & CONNECTED) !== 0) {
-			derived.f ^= CONNECTED;
-			derived.f &= ~WAS_MARKED;
-		}
-
-		// In a fork it's possible that a derived is executed and gets reactions, then commits, but is
-		// never re-executed. This is possible when the derived is only executed once in the context
-		// of a new branch which happens before fork.commit() runs. In this case, the derived still has
-		// UNINITIALIZED as its value, and then when it's loosing its reactions we need to ensure it stays
-		// DIRTY so it is reexecuted once someone wants its value again.
-		if (derived.v !== UNINITIALIZED) {
-			update_derived_status(derived);
-		}
-
-		// freeze any effects inside this derived
-		freeze_derived_effects(derived);
-
-		// Disconnect any reactions owned by this reaction
-		remove_reactions(derived, 0);
+		disconnect_derived(/** @type {Derived} */ (dependency));
 	}
+}
+
+/**
+ * Disconnect a derived that no longer has any reactions from the graph, so that it
+ * can either reconnect in the future, or be GC'd by the VM.
+ * @param {Derived} derived
+ * @returns {void}
+ */
+function disconnect_derived(derived) {
+	// If we are working with a derived that is owned by an effect, then mark it as being
+	// disconnected and remove the mark flag, as it cannot be reliably removed otherwise
+	if ((derived.f & CONNECTED) !== 0) {
+		derived.f ^= CONNECTED;
+		derived.f &= ~WAS_MARKED;
+	}
+
+	// In a fork it's possible that a derived is executed and gets reactions, then commits, but is
+	// never re-executed. This is possible when the derived is only executed once in the context
+	// of a new branch which happens before fork.commit() runs. In this case, the derived still has
+	// UNINITIALIZED as its value, and then when it's loosing its reactions we need to ensure it stays
+	// DIRTY so it is reexecuted once someone wants its value again.
+	if (derived.v !== UNINITIALIZED) {
+		update_derived_status(derived);
+	}
+
+	// freeze any effects inside this derived
+	freeze_derived_effects(derived);
+
+	// Disconnect any reactions owned by this reaction
+	remove_reactions(derived, 0);
 }
 
 /**
@@ -666,6 +716,16 @@ export function get(signal) {
 			!untracking &&
 			active_reaction !== null &&
 			(is_updating_effect || (active_reaction.f & CONNECTED) !== 0);
+
+		// Track deriveds this run connects whose reader-registration is deferred to commit
+		// (the `REACTION_IS_UPDATING` init/update cycle), so `update_reaction`'s `catch` can
+		// undo the connection if the run throws before committing (#18414). A read after an
+		// `await` registers the reader immediately (see the dependency-tracking branch above),
+		// so it can't be stranded — tracking it would only pin the derived in
+		// `connected_deriveds` (reset per `update_reaction`) until the module is torn down.
+		if (should_connect && (/** @type {Reaction} */ (active_reaction).f & REACTION_IS_UPDATING) !== 0) {
+			(connected_deriveds ??= []).push(derived);
+		}
 
 		var is_new = (derived.f & REACTION_RAN) === 0;
 

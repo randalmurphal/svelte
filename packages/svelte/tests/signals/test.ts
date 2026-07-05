@@ -1503,4 +1503,124 @@ describe('signals', () => {
 			assert.deepEqual(log, ['inner destroyed', 'inner destroyed']);
 		};
 	});
+
+	// https://github.com/sveltejs/svelte/issues/18414
+	// A reaction that first-reads a not-yet-evaluated derived connects that derived into its
+	// dependencies' `reactions` (via `get`'s connect-before-`update_derived` path) but only
+	// registers itself as the derived's reader once its own run completes. A throw in between
+	// left the derived CONNECTED with zero reactions of its own — a state the disconnect
+	// cascade can never reach — so it (and everything it retained) leaked permanently.
+	test('a reaction that throws after first-reading a fresh derived does not leak it', () => {
+		const src = state(0);
+		const pane = derived(() => $.get(src));
+		const base = derived(() => $.get(pane) + ':base');
+		// `extra` is first evaluated in the same update that then throws
+		const extra = derived(() => $.get(pane) + ':extra');
+		const flag = state(false);
+
+		const destroy = effect_root(() => {
+			render_effect(() => {
+				if ($.get(flag)) {
+					$.get(extra); // first read -> `extra` connects itself to `pane`
+					throw new Error('render boom'); // ...before this reader registers into `extra.reactions`
+				} else {
+					$.get(base);
+				}
+			});
+		});
+
+		return () => {
+			try {
+				flushSync(() => set(flag, true));
+			} catch {}
+
+			destroy();
+
+			// the readerless connected `extra` must not keep `pane` (and thus `src`) subscribed
+			assert.equal(src.reactions, null);
+		};
+	});
+
+	// https://github.com/sveltejs/svelte/issues/18414
+	// The unwind must disconnect only the deriveds the FAILING run connected. A derived
+	// connected by an outer, still-running reaction is legitimately readerless until that
+	// outer run commits; a nested throwing reaction that also reads it must not disconnect
+	// it, or the outer reader ends up orphaned from its source (silent reactivity loss).
+	test('unwinding a thrown reaction keeps a derived connected by an outer run', () => {
+		const s = state(0);
+		const d = derived(() => $.get(s));
+		const throwing = derived(() => {
+			$.get(d);
+			throw new Error('boom');
+		});
+		const log: number[] = [];
+
+		const destroy = effect_root(() => {
+			render_effect(() => {
+				log.push($.get(d)); // fresh-connects `d` during THIS (outer) run
+				try {
+					$.get(throwing); // `throwing`'s failed run also reads the (already connected) `d`
+				} catch {}
+			});
+		});
+
+		return () => {
+			flushSync();
+			assert.deepEqual(log, [0]);
+
+			// `d` must still be subscribed to `s`, so the effect re-runs on change
+			flushSync(() => set(s, 1));
+			assert.deepEqual(log, [0, 1]);
+
+			destroy();
+			assert.equal(s.reactions, null);
+		};
+	});
+
+	// https://github.com/sveltejs/svelte/issues/18414
+	// `get`'s throw-unwind tracking (`connected_deriveds`) deliberately skips reads made
+	// outside the reader's init/update cycle (REACTION_IS_UPDATING unset — i.e. after an
+	// `await`). That skip is sound ONLY because such reads register the reader into the
+	// derived's `reactions` immediately, so a throw after the read can't strand the derived
+	// readerless. This pins that invariant: if post-cycle dependency registration ever
+	// becomes deferred too, the skip stops being safe and this test fails.
+	test('a connected reaction reading a derived outside its update cycle registers as its reader immediately', () => {
+		const src = state(0);
+		const keep = state(0);
+		const d = derived(() => $.get(src));
+
+		let e: Effect;
+		const destroy = effect_root(() => {
+			// the effect needs a dependency, else it is pruned from the effect tree after its
+			// first run (create_effect's "doesn't need to be kept in the tree" path) and the
+			// root's destroy would never reach it
+			e = render_effect(() => {
+				$.get(keep);
+			});
+		});
+
+		return () => {
+			flushSync();
+
+			// simulate a post-`await` continuation: the (connected, committed) effect is
+			// restored as active_reaction outside any `update_reaction` frame
+			$.set_active_reaction(e);
+			try {
+				$.get(d);
+			} finally {
+				$.set_active_reaction(null);
+			}
+
+			assert.ok(d.reactions?.includes(e), 'the reader registered at read time');
+			assert.ok(
+				src.reactions?.includes(d as unknown as Effect),
+				'the derived connected to its dep'
+			);
+
+			// ...and because the reader is registered, the normal disconnect cascade reaches
+			// the derived when the reader goes away — nothing is stranded
+			destroy();
+			assert.equal(src.reactions, null);
+		};
+	});
 });
